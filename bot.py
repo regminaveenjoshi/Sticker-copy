@@ -2,7 +2,7 @@
 
 Run:  BOT_TOKEN=123:abc python bot.py
 """
-import json
+import html
 import os
 import re
 import secrets
@@ -16,9 +16,23 @@ API = f"https://api.telegram.org/bot{TOKEN}/"
 
 LINK_RE = re.compile(r"(?:t\.me|telegram\.me)/(?:addstickers|addemoji)/([A-Za-z0-9_]+)")
 
-pending = {}   # user_id -> source pack / sticker waiting for a name
+pending = {}   # (chat_id, user_id) -> source pack / sticker waiting for a name
 busy = set()   # user_ids whose copy is running
 BOT_USERNAME = ""
+ANONYMOUS_ADMIN = 1087968824
+
+WELCOME = """<b>STICKER COPY BOT</b>
+
+Hey {name}, welcome.
+<blockquote>Copy any sticker pack or premium emoji pack and give it your own name.</blockquote>
+<b>In private chat</b>
+Send a sticker, premium emoji or pack link, then send the new name.
+
+<b>In groups</b>
+Reply to a sticker with <code>/clone</code>
+or do it in one step: <code>/clone My Pack</code>
+
+<code>/cancel</code> - stop"""
 
 
 class ApiError(Exception):
@@ -42,8 +56,11 @@ def api(method, files=None, **params):
     raise ApiError("Telegram rate limit, please try again later")
 
 
-def send(chat_id, text):
-    return api("sendMessage", chat_id=chat_id, text=text)
+def send(chat_id, text, reply_to=None, **extra):
+    if reply_to:
+        extra["reply_parameters"] = {"message_id": reply_to,
+                                     "allow_sending_without_reply": True}
+    return api("sendMessage", chat_id=chat_id, text=text, **extra)
 
 
 def input_sticker(st):
@@ -84,13 +101,13 @@ def put_sticker(method, user_id, st, **params):
             item = reupload(user_id, item)
 
 
-def copy_pack(chat_id, user_id, source, title):
+def copy_pack(chat_id, user_id, source, title, reply_to=None):
     try:
         stickers = source["stickers"]
         kind = source["sticker_type"]
         name = f"p{secrets.token_hex(5)}_by_{BOT_USERNAME}"
         total = len(stickers)
-        status = send(chat_id, f"Copying: 0/{total}")
+        status = send(chat_id, f"Copying: 0/{total}", reply_to)
 
         # Create with the first sticker that Telegram accepts.
         start, error = None, "no stickers found"
@@ -108,7 +125,10 @@ def copy_pack(chat_id, user_id, source, title):
                 if "file" not in error.lower() and "STICKER" not in error:
                     break
         if start is None:
-            send(chat_id, f"Could not create the pack: {error}")
+            hint = ""
+            if "PEER_ID_INVALID" in error or "user not found" in error.lower():
+                hint = f"\nOpen @{BOT_USERNAME} in private, press Start, then try again."
+            send(chat_id, f"Could not create the pack: {error}{hint}", reply_to)
             return
 
         done, failed = 1, start - 1
@@ -130,7 +150,7 @@ def copy_pack(chat_id, user_id, source, title):
         text = f"Done: {done}/{total} copied."
         if failed:
             text += f" {failed} failed."
-        send(chat_id, f"{text}\nhttps://t.me/{path}/{name}")
+        send(chat_id, f"{text}\nhttps://t.me/{path}/{name}", reply_to)
     except ApiError as e:
         print("copy failed:", e)
     finally:
@@ -147,68 +167,124 @@ def load_set(set_name):
     }
 
 
-def handle(msg):
-    if msg["chat"]["type"] != "private":
+def find_source(msg):
+    """Return the pack / stickers found in a message, or None."""
+    sticker = msg.get("sticker")
+    text = msg.get("text") or msg.get("caption") or ""
+    link = LINK_RE.search(text)
+    entities = msg.get("entities") or msg.get("caption_entities") or []
+    emoji_ids = [e["custom_emoji_id"] for e in entities if e["type"] == "custom_emoji"]
+
+    if not sticker and emoji_ids:
+        found = api("getCustomEmojiStickers",
+                    custom_emoji_ids=list(dict.fromkeys(emoji_ids))[:200])
+        if len({x.get("set_name") for x in found}) > 1:
+            # Different packs: copy only the emojis that were sent.
+            return {"title": None, "sticker_type": "custom_emoji", "stickers": found,
+                    "needs_repainting": all(x.get("needs_repainting") for x in found)}
+        if found:
+            sticker = found[0]
+
+    if sticker and sticker.get("set_name"):
+        return load_set(sticker["set_name"])
+    if sticker:
+        return {"title": None, "sticker_type": sticker.get("type", "regular"),
+                "stickers": [sticker]}
+    if link:
+        return load_set(link.group(1))
+    return None
+
+
+def start_copy(chat_id, user_id, source, title, reply_to):
+    if len(title) > 64:
+        send(chat_id, "The name must be 64 characters or less.", reply_to)
         return
-    chat_id, user_id = msg["chat"]["id"], msg["from"]["id"]
+    pending.pop((chat_id, user_id), None)
+    busy.add(user_id)
+    threading.Thread(target=copy_pack, daemon=True,
+                     args=(chat_id, user_id, source, title, reply_to)).start()
+
+
+def handle(msg):
+    chat, user = msg["chat"], msg.get("from")
+    if not user or chat["type"] == "channel":
+        return
+    private = chat["type"] == "private"
+    chat_id, user_id, key = chat["id"], user["id"], (chat["id"], user["id"])
+    reply_to = None if private else msg["message_id"]
     text = (msg.get("text") or "").strip()
 
-    if text.startswith("/start"):
-        send(chat_id, "Send me a sticker, premium emoji or pack link "
-                      "and I will copy it.\n/cancel - to stop")
+    command, args = "", ""
+    if text.startswith("/"):
+        head, *rest = text.split(maxsplit=1)
+        command, _, target = head.lower().partition("@")
+        if target and target != BOT_USERNAME.lower():
+            return   # meant for another bot
+        args = rest[0].strip() if rest else ""
+
+    if command in ("/start", "/help"):
+        button = {"inline_keyboard": [[{
+            "text": "Add me to your group",
+            "url": f"https://t.me/{BOT_USERNAME}?startgroup=true"}]]}
+        send(chat_id, WELCOME.format(name=html.escape(user.get("first_name", "there"))),
+             reply_to, parse_mode="HTML", reply_markup=button)
         return
-    if text == "/cancel":
-        pending.pop(user_id, None)
-        send(chat_id, "Cancelled.")
+    if command == "/cancel":
+        if pending.pop(key, None):
+            send(chat_id, "Cancelled.", reply_to)
+        elif private:
+            send(chat_id, "Nothing to cancel.")
+        return
+
+    # In groups, stay quiet unless asked: /clone, or a reply to the bot.
+    replied = msg.get("reply_to_message") or {}
+    answering_me = (replied.get("from") or {}).get("username") == BOT_USERNAME
+    naming = key in pending and text and not command and (private or answering_me)
+    if command and command != "/clone":
+        return
+    if not private and command != "/clone" and not naming:
+        return
+
+    if user_id == ANONYMOUS_ADMIN or user.get("is_bot"):
+        send(chat_id, "Turn off anonymous mode to copy a pack.", reply_to)
         return
     if user_id in busy:
-        send(chat_id, "Your previous pack is still copying, please wait.")
+        send(chat_id, "Your previous pack is still copying, please wait.", reply_to)
         return
 
-    sticker = msg.get("sticker")
-    link = LINK_RE.search(text)
-    # Premium custom emoji sent as text
-    emoji_ids = [e["custom_emoji_id"] for e in msg.get("entities", [])
-                 if e["type"] == "custom_emoji"]
     try:
-        mix = []
-        if not sticker and emoji_ids:
-            found = api("getCustomEmojiStickers",
-                        custom_emoji_ids=list(dict.fromkeys(emoji_ids))[:200])
-            if len({x.get("set_name") for x in found}) > 1:
-                mix = found          # different packs: copy only the sent emojis
-            elif found:
-                sticker = found[0]   # one pack: copy the whole pack
-
-        if mix:
-            source = {"title": None, "sticker_type": "custom_emoji", "stickers": mix,
-                      "needs_repainting": all(x.get("needs_repainting") for x in mix)}
-        elif sticker and sticker.get("set_name"):
-            source = load_set(sticker["set_name"])
-        elif sticker:
-            source = {"title": None, "sticker_type": sticker.get("type", "regular"),
-                      "stickers": [sticker]}
-        elif link:
-            source = load_set(link.group(1))
-        elif user_id in pending and text and not text.startswith("/"):
-            if len(text) > 64:
-                send(chat_id, "The name must be 64 characters or less.")
+        if command == "/clone":
+            source = find_source(replied) if replied else None
+            if not source:
+                # Link or premium emoji typed in the command itself
+                source = find_source(msg)
+                args = "" if source else args
+            if not source:
+                send(chat_id, "Reply to a sticker or premium emoji with /clone",
+                     reply_to)
                 return
-            busy.add(user_id)
-            threading.Thread(target=copy_pack, daemon=True,
-                             args=(chat_id, user_id, pending.pop(user_id), text)).start()
-            return
+            if args:
+                start_copy(chat_id, user_id, source, args, reply_to)
+                return
         else:
-            send(chat_id, "Send a sticker or a pack link.")
-            return
+            source = None if naming and not LINK_RE.search(text) else find_source(msg)
+            if not source:
+                if naming:
+                    start_copy(chat_id, user_id, pending[key], text, reply_to)
+                else:
+                    send(chat_id, "Send a sticker or a pack link.")
+                return
     except ApiError as e:
-        send(chat_id, f"Could not load the pack: {e}")
+        send(chat_id, f"Could not load the pack: {e}", reply_to)
         return
 
-    pending[user_id] = source
+    pending[key] = source
     old = f"Pack: {source['title']}\n" if source["title"] else ""
-    send(chat_id, f"{old}Stickers: {len(source['stickers'])}\n\n"
-                  "What should I name the new pack?")
+    extra = {} if private else {"reply_markup": {"force_reply": True, "selective": True}}
+    ask = "What should I name the new pack?"
+    if not private:
+        ask += " Reply to this message."
+    send(chat_id, f"{old}Stickers: {len(source['stickers'])}\n\n{ask}", reply_to, **extra)
 
 
 def main():
