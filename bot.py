@@ -3,9 +3,12 @@
 Run:  BOT_TOKEN=123:abc python bot.py
 """
 import html
+import json
 import os
 import re
 import secrets
+import subprocess
+import tempfile
 import threading
 import time
 
@@ -28,7 +31,11 @@ Hey {name}, welcome.
 <b>In private chat</b>
 Send a sticker, premium emoji or pack link, then send the new name.
 
+<b>Make your own sticker</b>
+Send a photo, GIF or video (up to 20 MB). Videos are cut to 3 seconds.
+
 <b>In groups</b>
+Reply to media with <code>/sticker</code>
 Reply to a sticker with <code>/clone</code>
 or do it in one step: <code>/clone My Pack</code>
 
@@ -42,7 +49,12 @@ class ApiError(Exception):
 def api(method, files=None, **params):
     for _ in range(5):
         try:
-            body = {"data": params, "files": files} if files else {"json": params}
+            if files:   # multipart: nested values must be JSON strings
+                data = {k: json.dumps(v) if isinstance(v, dict) else v
+                        for k, v in params.items()}
+                body = {"data": data, "files": files}
+            else:
+                body = {"json": params}
             res = requests.post(API + method, timeout=70, **body).json()
         except (requests.RequestException, ValueError):
             # Do not include the original error: it contains the bot token.
@@ -167,6 +179,78 @@ def load_set(set_name):
     }
 
 
+MAX_BYTES = 20 * 1024 * 1024   # Telegram's download limit for bots
+converting = threading.Semaphore(1)   # one ffmpeg at a time, spare the server
+
+
+def find_media(msg):
+    """Return (file, is_video) for a photo, GIF or video, else None."""
+    if msg.get("photo"):
+        return msg["photo"][-1], False
+    for key in ("animation", "video", "video_note"):
+        if msg.get(key):
+            return msg[key], True
+    doc = msg.get("document") or {}
+    mime = doc.get("mime_type", "")
+    if mime.startswith(("image/", "video/")):
+        return doc, mime.startswith("video/") or mime == "image/gif"
+    return None
+
+
+def convert(data, is_video):
+    """Convert to a Telegram sticker: .webm (video) or .webp (image)."""
+    scale = "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "input")
+        out = os.path.join(tmp, "out.webm" if is_video else "out.webp")
+        with open(src, "wb") as f:
+            f.write(data)
+        # Try lower quality until the file fits Telegram's size limit.
+        for level in ((600, 400, 250, 150, 90) if is_video else (90, 75, 55, 35)):
+            if is_video:
+                opts = ["-t", "2.95", "-an", "-vf", scale + ",fps=30", "-c:v", "libvpx-vp9",
+                        "-pix_fmt", "yuva420p", "-b:v", f"{level}k",
+                        "-deadline", "good", "-cpu-used", "4"]
+            else:
+                opts = ["-frames:v", "1", "-vf", scale, "-c:v", "libwebp",
+                        "-quality", str(level)]
+            try:
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+                                "-protocol_whitelist", "file", "-i", src, *opts, out],
+                               check=True, timeout=120, capture_output=True)
+            except FileNotFoundError:
+                raise ApiError("ffmpeg is not installed on the server") from None
+            except subprocess.SubprocessError:
+                raise ApiError("this file could not be converted") from None
+            if os.path.getsize(out) <= (256 if is_video else 512) * 1024:
+                with open(out, "rb") as f:
+                    return os.path.basename(out), f.read()
+    raise ApiError("the result is too big for a sticker")
+
+
+def make_sticker(chat_id, user_id, media, is_video, reply_to, private):
+    try:
+        with converting:
+            path = api("getFile", file_id=media["file_id"])["file_path"]
+            try:
+                r = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}",
+                                 timeout=120)
+                r.raise_for_status()
+            except requests.RequestException:
+                raise ApiError("file download failed") from None
+            name, data = convert(r.content, is_video)
+        extra = {"reply_parameters": {"message_id": reply_to}} if reply_to else {}
+        sent = api("sendSticker", chat_id=chat_id, files={"sticker": (name, data)}, **extra)
+        if private and sent.get("sticker"):
+            pending[(chat_id, user_id)] = {"title": None, "sticker_type": "regular",
+                                           "stickers": [sent["sticker"]]}
+            send(chat_id, "Send a name to save it in a new pack, or /cancel.")
+    except ApiError as e:
+        send(chat_id, f"Could not make the sticker: {e}", reply_to)
+    finally:
+        busy.discard(user_id)
+
+
 def find_source(msg):
     """Return the pack / stickers found in a message, or None."""
     sticker = msg.get("sticker")
@@ -240,16 +324,35 @@ def handle(msg):
     replied = msg.get("reply_to_message") or {}
     answering_me = (replied.get("from") or {}).get("username") == BOT_USERNAME
     naming = key in pending and text and not command and (private or answering_me)
-    if command and command != "/clone":
+    media = None
+    if command == "/sticker":
+        media = find_media(replied)
+        if not media:
+            send(chat_id, "Reply to a photo, GIF or video with /sticker", reply_to)
+            return
+    elif private and not command:
+        media = find_media(msg)
+    if command and command not in ("/clone", "/sticker"):
         return
-    if not private and command != "/clone" and not naming:
+    if not private and command not in ("/clone", "/sticker") and not naming:
         return
 
     if user_id == ANONYMOUS_ADMIN or user.get("is_bot"):
         send(chat_id, "Turn off anonymous mode to copy a pack.", reply_to)
         return
     if user_id in busy:
-        send(chat_id, "Your previous pack is still copying, please wait.", reply_to)
+        send(chat_id, "Your previous request is still running, please wait.", reply_to)
+        return
+
+    if media:
+        file, is_video = media
+        if file.get("file_size", 0) > MAX_BYTES:
+            send(chat_id, "The file must be 20 MB or smaller.", reply_to)
+            return
+        pending.pop(key, None)
+        busy.add(user_id)
+        threading.Thread(target=make_sticker, daemon=True,
+                         args=(chat_id, user_id, file, is_video, reply_to, private)).start()
         return
 
     try:
