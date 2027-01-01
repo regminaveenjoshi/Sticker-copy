@@ -18,3 +18,5 @@ Reply to a sticker with `/clone`, or `/clone New Name`.
 ## Make stickers
 
 Send a photo, GIF or video (up to 20 MB) in private, or reply `/sticker` in a group. Needs ffmpeg: `apt install -y ffmpeg`.
+
+Add caption `black` or `white` to remove that background (`/sticker white` in groups).

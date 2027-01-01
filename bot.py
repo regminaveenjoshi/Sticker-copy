@@ -33,9 +33,10 @@ Send a sticker, premium emoji or pack link, then send the new name.
 
 <b>Make your own sticker</b>
 Send a photo, GIF or video (up to 20 MB). Videos are cut to 3 seconds.
+Add caption <code>black</code> or <code>white</code> to remove that background.
 
 <b>In groups</b>
-Reply to media with <code>/sticker</code>
+Reply to media with <code>/sticker</code> (or <code>/sticker white</code>)
 Reply to a sticker with <code>/clone</code>
 or do it in one step: <code>/clone My Pack</code>
 
@@ -197,7 +198,54 @@ def find_media(msg):
     return None
 
 
-def convert(data, is_video):
+COLORS = {"black": 0, "white": 255}
+
+
+def ffmpeg(*args):
+    try:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+                        "-protocol_whitelist", "file", *args],
+                       check=True, timeout=120, capture_output=True)
+    except FileNotFoundError:
+        raise ApiError("ffmpeg is not installed on the server") from None
+    except subprocess.SubprocessError:
+        raise ApiError("this file could not be converted") from None
+
+
+def clear_background(path, level, tolerance=40):
+    """Make black/white transparent, only where it touches the image edge."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    start = raw.index(b"ENDHDR\n") + 7
+    head = dict(line.split(b" ", 1) for line in raw[:start].split(b"\n") if b" " in line)
+    w, h = int(head[b"WIDTH"]), int(head[b"HEIGHT"])
+    px = bytearray(raw[start:])
+    seen = bytearray(w * h)
+    stack = [*range(w), *range(w * (h - 1), w * h),
+             *range(0, w * h, w), *range(w - 1, w * h, w)]
+    while stack:
+        i = stack.pop()
+        if seen[i]:
+            continue
+        seen[i] = 1
+        o = i * 4
+        if px[o + 3] and any(abs(px[o + c] - level) > tolerance for c in range(3)):
+            continue   # reached the subject
+        px[o + 3] = 0
+        x = i % w
+        if x:
+            stack.append(i - 1)
+        if x < w - 1:
+            stack.append(i + 1)
+        if i >= w:
+            stack.append(i - w)
+        if i < w * (h - 1):
+            stack.append(i + w)
+    with open(path, "wb") as f:
+        f.write(raw[:start] + px)
+
+
+def convert(data, is_video, remove=None):
     """Convert to a Telegram sticker: .webm (video) or .webp (image)."""
     scale = "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2"
     with tempfile.TemporaryDirectory() as tmp:
@@ -205,30 +253,32 @@ def convert(data, is_video):
         out = os.path.join(tmp, "out.webm" if is_video else "out.webp")
         with open(src, "wb") as f:
             f.write(data)
+        key = ""
+        if remove and is_video:
+            key = f"format=rgba,colorkey={remove}:0.15:0.05,"
+        elif remove:
+            pam = os.path.join(tmp, "frame.pam")
+            ffmpeg("-i", src, "-frames:v", "1", "-vf", scale, "-pix_fmt", "rgba",
+                   "-c:v", "pam", "-f", "image2", pam)
+            clear_background(pam, COLORS[remove])
+            src = pam
         # Try lower quality until the file fits Telegram's size limit.
         for level in ((600, 400, 250, 150, 90) if is_video else (90, 75, 55, 35)):
             if is_video:
-                opts = ["-t", "2.95", "-an", "-vf", scale + ",fps=30", "-c:v", "libvpx-vp9",
+                opts = ["-t", "2.95", "-an", "-vf", key + scale + ",fps=30", "-c:v", "libvpx-vp9",
                         "-pix_fmt", "yuva420p", "-b:v", f"{level}k",
                         "-deadline", "good", "-cpu-used", "4"]
             else:
                 opts = ["-frames:v", "1", "-vf", scale, "-c:v", "libwebp",
                         "-quality", str(level)]
-            try:
-                subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
-                                "-protocol_whitelist", "file", "-i", src, *opts, out],
-                               check=True, timeout=120, capture_output=True)
-            except FileNotFoundError:
-                raise ApiError("ffmpeg is not installed on the server") from None
-            except subprocess.SubprocessError:
-                raise ApiError("this file could not be converted") from None
+            ffmpeg("-i", src, *opts, out)
             if os.path.getsize(out) <= (256 if is_video else 512) * 1024:
                 with open(out, "rb") as f:
                     return os.path.basename(out), f.read()
     raise ApiError("the result is too big for a sticker")
 
 
-def make_sticker(chat_id, user_id, media, is_video, reply_to, private):
+def make_sticker(chat_id, user_id, media, is_video, reply_to, private, remove=None):
     try:
         with converting:
             path = api("getFile", file_id=media["file_id"])["file_path"]
@@ -238,7 +288,7 @@ def make_sticker(chat_id, user_id, media, is_video, reply_to, private):
                 r.raise_for_status()
             except requests.RequestException:
                 raise ApiError("file download failed") from None
-            name, data = convert(r.content, is_video)
+            name, data = convert(r.content, is_video, remove)
         extra = {"reply_parameters": {"message_id": reply_to}} if reply_to else {}
         sent = api("sendSticker", chat_id=chat_id, files={"sticker": (name, data)}, **extra)
         if private and sent.get("sticker"):
@@ -324,6 +374,9 @@ def handle(msg):
     replied = msg.get("reply_to_message") or {}
     answering_me = (replied.get("from") or {}).get("username") == BOT_USERNAME
     naming = key in pending and text and not command and (private or answering_me)
+    # "black" or "white" in the caption or command removes that background
+    words = (args if command else msg.get("caption") or "").lower().split()
+    remove = next((c for c in COLORS if c in words), None)
     media = None
     if command == "/sticker":
         media = find_media(replied)
@@ -352,7 +405,7 @@ def handle(msg):
         pending.pop(key, None)
         busy.add(user_id)
         threading.Thread(target=make_sticker, daemon=True,
-                         args=(chat_id, user_id, file, is_video, reply_to, private)).start()
+                         args=(chat_id, user_id, file, is_video, reply_to, private, remove)).start()
         return
 
     try:
