@@ -20,3 +20,5 @@ Reply to a sticker with `/clone`, or `/clone New Name`.
 Send a photo, GIF or video (up to 20 MB) in private, or reply `/sticker` in a group. Needs ffmpeg: `apt install -y ffmpeg`.
 
 Add caption `black` or `white` to remove that background (`/sticker white` in groups).
+
+Reply `/nobg` to a photo, GIF, video or sticker to remove a plain black or white background.

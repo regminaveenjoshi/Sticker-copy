@@ -36,7 +36,8 @@ Send a photo, GIF or video (up to 20 MB). Videos are cut to 3 seconds.
 Add caption <code>black</code> or <code>white</code> to remove that background.
 
 <b>In groups</b>
-Reply to media with <code>/sticker</code> (or <code>/sticker white</code>)
+Reply to media with <code>/sticker</code>
+Reply with <code>/nobg</code> to remove a black or white background
 Reply to a sticker with <code>/clone</code>
 or do it in one step: <code>/clone My Pack</code>
 
@@ -186,6 +187,9 @@ converting = threading.Semaphore(1)   # one ffmpeg at a time, spare the server
 
 def find_media(msg):
     """Return (file, is_video) for a photo, GIF or video, else None."""
+    st = msg.get("sticker")
+    if st and not st.get("is_animated"):   # .tgs stickers can't be converted
+        return st, st.get("is_video", False)
     if msg.get("photo"):
         return msg["photo"][-1], False
     for key in ("animation", "video", "video_note"):
@@ -242,10 +246,21 @@ def clear_frame(px, w, h, level, tolerance=40):
                     j = todo.find(1, gap, end) if gap >= 0 else -1
 
 
-def clear_background(path, level):
+def clear_background(path, level=None):
     """Apply clear_frame to every frame in a file of PAM images."""
     with open(path, "rb") as f:
         data = bytearray(f.read())
+    if level is None:   # pick black or white from the first frame's corners
+        start = data.index(b"ENDHDR\n") + 7
+        head = dict(line.split(b" ", 1)
+                    for line in bytes(data[:start]).split(b"\n") if b" " in line)
+        w, h = int(head[b"WIDTH"]), int(head[b"HEIGHT"])
+        corners = [data[start + i * 4:start + i * 4 + 3]
+                   for i in (0, w - 1, w * (h - 1), w * h - 1)]
+        level = next((v for v in COLORS.values()
+                      if sum(all(abs(c - v) <= 40 for c in px) for px in corners) >= 2), None)
+        if level is None:
+            raise ApiError("the background is not plain black or white")
     pos = 0
     while pos < len(data):
         start = data.index(b"ENDHDR\n", pos) + 7
@@ -276,7 +291,7 @@ def convert(data, is_video, remove=None):
                    else ["-frames:v", "1", "-vf", scale])
             ffmpeg(*source, *cut, "-pix_fmt", "rgba", "-c:v", "pam",
                    "-f", "image2pipe", frames)
-            clear_background(frames, COLORS[remove])
+            clear_background(frames, COLORS.get(remove))
             source = ["-f", "image2pipe", "-framerate", "30", "-c:v", "pam", "-i", frames]
         # Try lower quality until the file fits Telegram's size limit.
         for level in ((600, 400, 250, 150, 90) if is_video else (90, 75, 55, 35)):
@@ -393,17 +408,19 @@ def handle(msg):
     # "black" or "white" in the caption or command removes that background
     words = (args if command else msg.get("caption") or "").lower().split()
     remove = next((c for c in COLORS if c in words), None)
+    if command == "/nobg" or (not command and "nobg" in words):
+        remove = remove or "auto"
     media = None
-    if command == "/sticker":
+    if command in ("/sticker", "/nobg"):
         media = find_media(replied)
         if not media:
-            send(chat_id, "Reply to a photo, GIF or video with /sticker", reply_to)
+            send(chat_id, f"Reply to a photo, GIF, video or sticker with {command}", reply_to)
             return
     elif private and not command:
         media = find_media(msg)
-    if command and command not in ("/clone", "/sticker"):
+    if command and command not in ("/clone", "/sticker", "/nobg"):
         return
-    if not private and command not in ("/clone", "/sticker") and not naming:
+    if not private and command not in ("/clone", "/sticker", "/nobg") and not naming:
         return
 
     if user_id == ANONYMOUS_ADMIN or user.get("is_bot"):
