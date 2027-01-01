@@ -212,37 +212,52 @@ def ffmpeg(*args):
         raise ApiError("this file could not be converted") from None
 
 
-def clear_background(path, level, tolerance=40):
-    """Make black/white transparent, only where it touches the image edge."""
-    with open(path, "rb") as f:
-        raw = f.read()
-    start = raw.index(b"ENDHDR\n") + 7
-    head = dict(line.split(b" ", 1) for line in raw[:start].split(b"\n") if b" " in line)
-    w, h = int(head[b"WIDTH"]), int(head[b"HEIGHT"])
-    px = bytearray(raw[start:])
-    seen = bytearray(w * h)
+def clear_frame(px, w, h, level, tolerance=40):
+    """Make black/white transparent, only where it touches the frame edge."""
+    near = bytes(abs(v - level) <= tolerance for v in range(256))
+    r, g, b = (int.from_bytes(px[c::4].translate(near), "big") for c in range(3))
+    todo = bytearray((r & g & b).to_bytes(w * h, "big"))   # 1 = background colour
+
     stack = [*range(w), *range(w * (h - 1), w * h),
              *range(0, w * h, w), *range(w - 1, w * h, w)]
     while stack:
         i = stack.pop()
-        if seen[i]:
+        if not todo[i]:
             continue
-        seen[i] = 1
-        o = i * 4
-        if px[o + 3] and any(abs(px[o + c] - level) > tolerance for c in range(3)):
-            continue   # reached the subject
-        px[o + 3] = 0
-        x = i % w
-        if x:
-            stack.append(i - 1)
-        if x < w - 1:
-            stack.append(i + 1)
-        if i >= w:
-            stack.append(i - w)
-        if i < w * (h - 1):
-            stack.append(i + w)
+        # Clear the whole horizontal run, then look above and below it.
+        row = i - i % w
+        left = todo.rfind(0, row, i) + 1 or row
+        right = todo.find(0, i, row + w)
+        if right < 0:
+            right = row + w
+        todo[left:right] = bytes(right - left)
+        px[left * 4 + 3:right * 4:4] = bytes(right - left)
+        for shift in (-w, w):
+            start, end = left + shift, right + shift
+            if 0 <= start < w * h:
+                j = todo.find(1, start, end)
+                while j >= 0:
+                    stack.append(j)
+                    gap = todo.find(0, j, end)
+                    j = todo.find(1, gap, end) if gap >= 0 else -1
+
+
+def clear_background(path, level):
+    """Apply clear_frame to every frame in a file of PAM images."""
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    pos = 0
+    while pos < len(data):
+        start = data.index(b"ENDHDR\n", pos) + 7
+        head = dict(line.split(b" ", 1)
+                    for line in bytes(data[pos:start]).split(b"\n") if b" " in line)
+        w, h = int(head[b"WIDTH"]), int(head[b"HEIGHT"])
+        pos = start + w * h * 4
+        frame = data[start:pos]
+        clear_frame(frame, w, h, level)
+        data[start:pos] = frame
     with open(path, "wb") as f:
-        f.write(raw[:start] + px)
+        f.write(data)
 
 
 def convert(data, is_video, remove=None):
@@ -253,25 +268,26 @@ def convert(data, is_video, remove=None):
         out = os.path.join(tmp, "out.webm" if is_video else "out.webp")
         with open(src, "wb") as f:
             f.write(data)
-        key = ""
-        if remove and is_video:
-            key = f"format=rgba,colorkey={remove}:0.15:0.05,"
-        elif remove:
-            pam = os.path.join(tmp, "frame.pam")
-            ffmpeg("-i", src, "-frames:v", "1", "-vf", scale, "-pix_fmt", "rgba",
-                   "-c:v", "pam", "-f", "image2", pam)
-            clear_background(pam, COLORS[remove])
-            src = pam
+        source = ["-i", src]
+        if remove:
+            # Unpack to raw frames, clear the background, then encode those.
+            frames = os.path.join(tmp, "frames.pam")
+            cut = (["-t", "2.95", "-vf", scale + ",fps=30"] if is_video
+                   else ["-frames:v", "1", "-vf", scale])
+            ffmpeg(*source, *cut, "-pix_fmt", "rgba", "-c:v", "pam",
+                   "-f", "image2pipe", frames)
+            clear_background(frames, COLORS[remove])
+            source = ["-f", "image2pipe", "-framerate", "30", "-c:v", "pam", "-i", frames]
         # Try lower quality until the file fits Telegram's size limit.
         for level in ((600, 400, 250, 150, 90) if is_video else (90, 75, 55, 35)):
             if is_video:
-                opts = ["-t", "2.95", "-an", "-vf", key + scale + ",fps=30", "-c:v", "libvpx-vp9",
+                opts = ["-t", "2.95", "-an", "-vf", scale + ",fps=30", "-c:v", "libvpx-vp9",
                         "-pix_fmt", "yuva420p", "-b:v", f"{level}k",
                         "-deadline", "good", "-cpu-used", "4"]
             else:
                 opts = ["-frames:v", "1", "-vf", scale, "-c:v", "libwebp",
                         "-quality", str(level)]
-            ffmpeg("-i", src, *opts, out)
+            ffmpeg(*source, *opts, out)
             if os.path.getsize(out) <= (256 if is_video else 512) * 1024:
                 with open(out, "rb") as f:
                     return os.path.basename(out), f.read()
