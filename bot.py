@@ -3,6 +3,7 @@
 Run:  BOT_TOKEN=123:abc python bot.py
 """
 import html
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 
 import requests
 
@@ -31,6 +33,10 @@ Hey {name}, welcome.
 <b>In private chat</b>
 Send a sticker, premium emoji or pack link, then send the new name.
 
+<b>Make a pack from a ZIP</b>
+Send a ZIP of <code>.tgs</code>, <code>.webm</code>, <code>.webp</code> or <code>.png</code> stickers, then send the pack name.
+Or put the name in the ZIP's caption.
+
 <b>Make your own sticker</b>
 Send a photo, GIF or video (up to 20 MB). Videos are cut to 3 seconds.
 Add caption <code>black</code> or <code>white</code> to remove that background.
@@ -38,6 +44,7 @@ Add caption <code>black</code> or <code>white</code> to remove that background.
 <b>In groups</b>
 Reply to media with <code>/sticker</code>
 Reply with <code>/nobg</code> to remove a black or white background
+Reply to a ZIP with <code>/pack My Pack</code>
 Reply to a sticker with <code>/clone</code>
 or do it in one step: <code>/clone My Pack</code>
 
@@ -80,7 +87,7 @@ def send(chat_id, text, reply_to=None, **extra):
 def input_sticker(st):
     fmt = "video" if st.get("is_video") else "animated" if st.get("is_animated") else "static"
     item = {
-        "sticker": st["file_id"],
+        "sticker": st.get("file_id", ""),   # filled in later for ZIP files
         "format": fmt,
         "emoji_list": [st.get("emoji") or "\u2b50"],
     }
@@ -105,6 +112,10 @@ def reupload(user_id, item):
 def put_sticker(method, user_id, st, **params):
     """Create a set or add to it; retry with a fresh upload if the file is refused."""
     item = input_sticker(st)
+    if "upload" in st:   # a file from a ZIP, not on Telegram yet
+        up = api("uploadStickerFile", user_id=user_id, sticker_format=item["format"],
+                 files={"sticker": st["upload"]})
+        item["sticker"] = up["file_id"]
     for attempt in range(2):
         value = {"stickers": [item]} if method == "createNewStickerSet" else {"sticker": item}
         try:
@@ -165,6 +176,9 @@ def copy_pack(chat_id, user_id, source, title, reply_to=None):
         if failed:
             text += f" {failed} failed."
         send(chat_id, f"{text}\nhttps://t.me/{path}/{name}", reply_to)
+        if kind == "regular":   # tapping this sticker opens the whole pack
+            first = api("getStickerSet", name=name)["stickers"][0]
+            api("sendSticker", chat_id=chat_id, sticker=first["file_id"])
     except ApiError as e:
         print("copy failed:", e)
     finally:
@@ -332,6 +346,84 @@ def make_sticker(chat_id, user_id, media, is_video, reply_to, private, remove=No
         busy.discard(user_id)
 
 
+# extension -> (flags used by input_sticker, Telegram's size limit)
+ZIP_TYPES = {
+    ".tgs": ({"is_animated": True}, 64 * 1024),
+    ".webm": ({"is_video": True}, 256 * 1024),
+    ".webp": ({}, 512 * 1024),
+    ".png": ({}, 512 * 1024),
+}
+MAX_PACK = 120   # Telegram's limit for a regular sticker set
+
+
+def is_zip(msg):
+    return (msg.get("document") or {}).get("file_name", "").lower().endswith(".zip")
+
+
+def natural_key(name):
+    """Sort 2.tgs before 10.tgs."""
+    return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", name)]
+
+
+def read_zip(data):
+    """Return (stickers, skipped) for the sticker files inside a ZIP."""
+    stickers, skipped = [], 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for info in sorted(z.infolist(), key=lambda i: natural_key(i.filename)):
+                base = info.filename.rsplit("/", 1)[-1]
+                ext = os.path.splitext(base)[1].lower()
+                if base.startswith(".") or ext not in ZIP_TYPES:
+                    continue
+                flags, limit = ZIP_TYPES[ext]
+                if info.file_size > limit or len(stickers) >= MAX_PACK:
+                    skipped += 1
+                    continue
+                stickers.append(dict(flags, upload=(base, z.read(info))))
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError):
+        raise ApiError("this ZIP could not be opened") from None
+    if not stickers:
+        raise ApiError("no usable .tgs, .webm, .webp or .png files in this ZIP")
+    return stickers, skipped
+
+
+def load_zip(chat_id, user_id, file, title, reply_to, private):
+    copying = False
+    try:
+        path = api("getFile", file_id=file["file_id"])["file_path"]
+        try:
+            r = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}",
+                             timeout=120)
+            r.raise_for_status()
+        except requests.RequestException:
+            raise ApiError("file download failed") from None
+        stickers, skipped = read_zip(r.content)
+        if skipped:
+            send(chat_id, f"Skipped {skipped}: too big, or over the {MAX_PACK} limit.",
+                 reply_to)
+        source = {"title": None, "sticker_type": "regular", "stickers": stickers}
+        if title and len(title) <= 64:
+            copying = True
+            start_copy(chat_id, user_id, source, title, reply_to)
+        else:
+            ask_name(chat_id, user_id, source, reply_to, private)
+    except ApiError as e:
+        send(chat_id, f"Could not load the ZIP: {e}", reply_to)
+    finally:
+        if not copying:   # copy_pack releases the user when it finishes
+            busy.discard(user_id)
+
+
+def ask_name(chat_id, user_id, source, reply_to, private):
+    pending[(chat_id, user_id)] = source
+    old = f"Pack: {source['title']}\n" if source["title"] else ""
+    extra = {} if private else {"reply_markup": {"force_reply": True, "selective": True}}
+    ask = "What should I name the new pack?"
+    if not private:
+        ask += " Reply to this message."
+    send(chat_id, f"{old}Stickers: {len(source['stickers'])}\n\n{ask}", reply_to, **extra)
+
+
 def find_source(msg):
     """Return the pack / stickers found in a message, or None."""
     sticker = msg.get("sticker")
@@ -410,17 +502,25 @@ def handle(msg):
     remove = next((c for c in COLORS if c in words), None)
     if command == "/nobg" or (not command and "nobg" in words):
         remove = remove or "auto"
+    archive, title = None, ""
+    if command == "/pack":
+        if not is_zip(replied):
+            send(chat_id, "Reply to a ZIP file with /pack My Pack", reply_to)
+            return
+        archive, title = replied["document"], args
+    elif private and not command and is_zip(msg):
+        archive, title = msg["document"], (msg.get("caption") or "").strip()
     media = None
     if command in ("/sticker", "/nobg"):
         media = find_media(replied)
         if not media:
             send(chat_id, f"Reply to a photo, GIF, video or sticker with {command}", reply_to)
             return
-    elif private and not command:
+    elif private and not command and not archive:
         media = find_media(msg)
-    if command and command not in ("/clone", "/sticker", "/nobg"):
+    if command and command not in ("/clone", "/sticker", "/nobg", "/pack"):
         return
-    if not private and command not in ("/clone", "/sticker", "/nobg") and not naming:
+    if not private and command not in ("/clone", "/sticker", "/nobg", "/pack") and not naming:
         return
 
     if user_id == ANONYMOUS_ADMIN or user.get("is_bot"):
@@ -428,6 +528,16 @@ def handle(msg):
         return
     if user_id in busy:
         send(chat_id, "Your previous request is still running, please wait.", reply_to)
+        return
+
+    if archive:
+        if archive.get("file_size", 0) > MAX_BYTES:
+            send(chat_id, "The file must be 20 MB or smaller.", reply_to)
+            return
+        pending.pop(key, None)
+        busy.add(user_id)
+        threading.Thread(target=load_zip, daemon=True,
+                         args=(chat_id, user_id, archive, title, reply_to, private)).start()
         return
 
     if media:
@@ -467,13 +577,7 @@ def handle(msg):
         send(chat_id, f"Could not load the pack: {e}", reply_to)
         return
 
-    pending[key] = source
-    old = f"Pack: {source['title']}\n" if source["title"] else ""
-    extra = {} if private else {"reply_markup": {"force_reply": True, "selective": True}}
-    ask = "What should I name the new pack?"
-    if not private:
-        ask += " Reply to this message."
-    send(chat_id, f"{old}Stickers: {len(source['stickers'])}\n\n{ask}", reply_to, **extra)
+    ask_name(chat_id, user_id, source, reply_to, private)
 
 
 def main():
