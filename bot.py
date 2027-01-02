@@ -74,6 +74,7 @@ def api(method, files=None, **params):
         wait = res.get("parameters", {}).get("retry_after")
         if not wait:
             raise ApiError(res.get("description", "unknown error"))
+        print(f"{method}: rate limited, waiting {wait}s", flush=True)
         time.sleep(wait + 1)
     raise ApiError("Telegram rate limit, please try again later")
 
@@ -127,6 +128,13 @@ def put_sticker(method, user_id, st, **params):
             item = reupload(user_id, item)
 
 
+def set_size(name):
+    try:
+        return len(api("getStickerSet", name=name)["stickers"])
+    except ApiError:
+        return 0
+
+
 def copy_pack(chat_id, user_id, source, title, reply_to=None):
     try:
         stickers = source["stickers"]
@@ -157,31 +165,46 @@ def copy_pack(chat_id, user_id, source, title, reply_to=None):
             send(chat_id, f"Could not create the pack: {error}{hint}", reply_to)
             return
 
-        done, failed = 1, start - 1
-        for st in stickers[start:]:
-            try:
-                put_sticker("addStickerToSet", user_id, st, name=name)
-                done += 1
-            except ApiError:
-                failed += 1
-            if (done + failed) % 10 == 0:
+        done, error = 1, ""
+        # Stickers refused before the pack was created get another try too.
+        queue = stickers[:start - 1] + stickers[start:]
+        for attempt in range(3):
+            if attempt and queue:
+                time.sleep(15 * attempt)   # give Telegram a break before retrying
+            left = []
+            for st in queue:
                 try:
-                    api("editMessageText", chat_id=chat_id,
-                        message_id=status["message_id"],
-                        text=f"Copying: {done + failed}/{total}")
-                except ApiError:
-                    pass
+                    put_sticker("addStickerToSet", user_id, st, name=name)
+                    done += 1
+                except ApiError as e:
+                    error = str(e)
+                    print("sticker failed:", error, flush=True)
+                    # The reply can get lost after Telegram has added the sticker.
+                    if error == "network error" and set_size(name) > done:
+                        done += 1
+                    else:
+                        left.append(st)
+                        continue
+                if done % 10 == 0:
+                    try:
+                        api("editMessageText", chat_id=chat_id,
+                            message_id=status["message_id"],
+                            text=f"Copying: {done}/{total}")
+                    except ApiError:
+                        pass
+            queue = left
+        failed = len(queue)
 
         path = "addemoji" if kind == "custom_emoji" else "addstickers"
         text = f"Done: {done}/{total} copied."
         if failed:
-            text += f" {failed} failed."
+            text += f" {failed} failed: {error}"
         send(chat_id, f"{text}\nhttps://t.me/{path}/{name}", reply_to)
         if kind == "regular":   # tapping this sticker opens the whole pack
             first = api("getStickerSet", name=name)["stickers"][0]
             api("sendSticker", chat_id=chat_id, sticker=first["file_id"])
     except ApiError as e:
-        print("copy failed:", e)
+        print("copy failed:", e, flush=True)
     finally:
         busy.discard(user_id)
 
