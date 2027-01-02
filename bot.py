@@ -44,7 +44,8 @@ Add caption <code>black</code> or <code>white</code> to remove that background.
 <b>In groups</b>
 Reply to media with <code>/sticker</code>
 Reply with <code>/nobg</code> to remove a black or white background
-Reply to a ZIP with <code>/pack My Pack</code>
+Send a ZIP, then reply to the bot with the pack name
+Or use <code>/pack My Pack</code> as its caption or as a reply to it
 Reply to a sticker with <code>/clone</code>
 or do it in one step: <code>/clone My Pack</code>
 
@@ -387,7 +388,7 @@ def read_zip(data):
     return stickers, skipped
 
 
-def load_zip(chat_id, user_id, file, title, reply_to, private):
+def load_zip(chat_id, user_id, file, title, reply_to, private, quiet=False):
     copying = False
     try:
         path = api("getFile", file_id=file["file_id"])["file_path"]
@@ -408,7 +409,8 @@ def load_zip(chat_id, user_id, file, title, reply_to, private):
         else:
             ask_name(chat_id, user_id, source, reply_to, private)
     except ApiError as e:
-        send(chat_id, f"Could not load the ZIP: {e}", reply_to)
+        if not quiet:
+            send(chat_id, f"Could not load the ZIP: {e}", reply_to)
     finally:
         if not copying:   # copy_pack releases the user when it finishes
             busy.discard(user_id)
@@ -502,14 +504,27 @@ def handle(msg):
     remove = next((c for c in COLORS if c in words), None)
     if command == "/nobg" or (not command and "nobg" in words):
         remove = remove or "auto"
-    archive, title = None, ""
-    if command == "/pack":
+    caption = (msg.get("caption") or "").strip()
+    if is_zip(msg) and caption.startswith("/"):   # /pack typed as the ZIP's caption
+        head, *rest = caption.split(maxsplit=1)
+        name, _, target = head.lower().partition("@")
+        if target and target != BOT_USERNAME.lower():
+            return   # meant for another bot
+        if name == "/pack":
+            command, args = name, rest[0].strip() if rest else ""
+    archive, title, quiet = None, "", False
+    if command == "/pack" and is_zip(msg):
+        archive, title = msg["document"], args
+    elif command == "/pack":
         if not is_zip(replied):
             send(chat_id, "Reply to a ZIP file with /pack My Pack", reply_to)
             return
         archive, title = replied["document"], args
-    elif private and not command and is_zip(msg):
-        archive, title = msg["document"], (msg.get("caption") or "").strip()
+    elif not command and is_zip(msg):
+        archive = msg["document"]
+        title = caption if private else ""
+        # Nobody asked the bot in a group: speak only if the ZIP has stickers.
+        quiet = not private
     media = None
     if command in ("/sticker", "/nobg"):
         media = find_media(replied)
@@ -520,9 +535,12 @@ def handle(msg):
         media = find_media(msg)
     if command and command not in ("/clone", "/sticker", "/nobg", "/pack"):
         return
-    if not private and command not in ("/clone", "/sticker", "/nobg", "/pack") and not naming:
+    if not private and command not in ("/clone", "/sticker", "/nobg", "/pack") and not naming and not archive:
         return
 
+    if quiet and (user_id == ANONYMOUS_ADMIN or user.get("is_bot") or user_id in busy
+                  or archive.get("file_size", 0) > MAX_BYTES):
+        return
     if user_id == ANONYMOUS_ADMIN or user.get("is_bot"):
         send(chat_id, "Turn off anonymous mode to copy a pack.", reply_to)
         return
@@ -534,10 +552,11 @@ def handle(msg):
         if archive.get("file_size", 0) > MAX_BYTES:
             send(chat_id, "The file must be 20 MB or smaller.", reply_to)
             return
-        pending.pop(key, None)
+        if not quiet:
+            pending.pop(key, None)
         busy.add(user_id)
         threading.Thread(target=load_zip, daemon=True,
-                         args=(chat_id, user_id, archive, title, reply_to, private)).start()
+                         args=(chat_id, user_id, archive, title, reply_to, private, quiet)).start()
         return
 
     if media:
